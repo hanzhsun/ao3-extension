@@ -12,8 +12,6 @@
 | **FicTracker**（stay） | 点状态时 create/update；点击重读表单带走 Maker notes                     |
 
 
-
-
 ### 安装
 
 1. Bookmark Maker、Seen History、FicTracker-stay
@@ -46,18 +44,19 @@
 | -------------------- | ------------------------------------- | --------------------------------------------------- |
 | **Seen Notes**       | `kudoshistory_seen` \ `FT_`*          | - 无书签 → CREATE 私密+Maker notes - 有书签缺 notes → UPDATE |
 | **Maker Backfill**   | `FT_`* + `kudoshistory_bookmarked`\FT | 只 UPDATE 已有书签；不 CREATE                              |
-| **Missing Bookmark** | backfill 记录的 FT 无书签列表                 | 查看 / 复制 / 清空                                        |
+| **Missing Bookmark** | backfill 记录的 FT 无书签列表 | 右下角面板（Userscripts 配色）；已删每条链接后 ✔️ keep / ❌ remove FT |
 
 
 无法查看的作品：
 
-- 有书签则 STAMP work id + 标签 `Deleted`
-- Maker 超时（仍可读）：只 stamp id，不加 Deleted
-- 无书签且 Maker 失败：Seen Notes 跳过（不建空书签）。
+- 有书签 → stamp work id + 标签 `Deleted`
+- Maker 超时（仍可读）→ 只 stamp id，不加 Deleted
+- 无书签且 Maker 失败（Seen Notes）→ 跳过，不建空书签
+- **FT + 已删 + 无书签**（Maker Backfill）→ 记入 **Missing Bookmark**；在该面板里 ✔️ 保留 FT / ❌ 从本地 FT 移除
 
 进度键：`ao3ext_seen_notes_done_v1`、`ao3ext_maker_backfill_done_v1`（需重跑时手动清）。Missing 列表：`ao3ext_maker_backfill_missing_v1`。
 
-跑批默认每批 **50** 篇；结束后右下角列出本批 **changed** 的 work 链接（created / updated / stamped），可 Copy。保持同一标签页打开（约 4s/篇）；`bookmark-patch` 在 batch `running` 时让路。
+跑批默认每批 **50** 篇；结束后列出本批 **changed** 链接。保持同一标签页打开（约 4s/篇）；`bookmark-patch` 在 batch `running` 时让路。
 
 ## AO3 FicTracker 1.6.7.10 stay
 
@@ -88,4 +87,23 @@ Preferences 里 FicTracker Settings 模板不编译（`{{ s.tag }}` 原样显示
 - `document-start` 注入样式防闪
 - 监听 DOM 清掉 Blocker 再次加上的边框类
 - 作品页 meta 卡补圆角裁切
+
+## AO3 Translator（fennec）
+
+- 原版保留：`AO3 Translator-1.10.2-2026-09-22.user.js`
+- 改动版：`AO3 Translator-1.10.2-fennec.user.js`（不要与原版同时启用）
+
+改动版：悬浮球位置 + 术语表双写 `localStorage`（`ao3t_*`），供 **AO3: Script Sync** 勾选同步；不含 API Key。已去掉 `@downloadURL` / `@updateURL`。
+
+在 Script Sync 存储表里打开下列键的 Sync（Source 可能为 unknown）：
+
+| localStorage 键 | 含义 |
+| --- | --- |
+| `ao3t_ao3_fab_position` | 悬浮球位置（含贴边） |
+| `ao3t_ao3_custom_glossaries` | 本地术语表 |
+| `ao3t_ao3_glossary_metadata` | 在线术语表启用状态 |
+| `ao3t_ao3_online_glossary_order` | 在线术语表顺序 |
+| `ao3t_ao3_last_selected_glossary_url` | 上次选中的术语表 |
+
+Fennec 等 GM 易丢环境：启动时若 GM 无值会从上述 `ao3t_*` 回填。
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name          notes-batch
-// @version       0.1
-// @description   Notes menu: Seen Notes (create/update for seen\\FT), Maker Backfill (update existing bookmarks), Missing Bookmark list. Default batch 50; lists changed work links after each batch.
+// @version       0.1.1
+// @description   Notes menu: Seen Notes / Maker Backfill / Missing Bookmark. Missing panel dismiss sticks; deleted flags persist across pages.
 // @match         *://archiveofourown.org/*
 // @match         *://www.archiveofourown.org/*
 // @grant         none
@@ -322,17 +322,71 @@
     function isUnavailableWorkPage(doc) {
         doc = doc || document;
         var text = pageText(doc);
-        if (/error\s*404|not found|has been deleted|deleted, sorry|page you were looking for doesn't exist/.test(text)) {
+        var title = ((doc.querySelector("title") && doc.querySelector("title").textContent) || "").toLowerCase();
+        if (/error\s*404|404\s*not\s*found|\bnot found\b|has been deleted|deleted, sorry|page you were looking for doesn't exist|couldn't find that work|could not find that work|we couldn't find/i.test(text)) {
             return true;
         }
+        if (/^\s*404\b|error\s*404|not found/i.test(title)) return true;
         if (/\bmystery\b|mystery work|this work is a mystery/.test(text)) return true;
         if (/restricted|sorry!? this work could not be found/.test(text) && !doc.querySelector("#workskin")) {
             return true;
         }
-        if (!doc.querySelector("#workskin") && !doc.querySelector("#bookmark_form_placement")) {
-            if (/404|sorry|deleted|mystery|restricted/.test(text)) return true;
+        // Deleted / 404 pages usually have neither work body nor bookmark form.
+        if (!doc.querySelector("#workskin") && !doc.querySelector("#bookmark_form_placement, form[action*='bookmarks']")) {
+            if (/404|sorry|deleted|mystery|restricted|not found|couldn't find|could not find/.test(text + " " + title)) {
+                return true;
+            }
+            // Bare AO3 chrome with no work content — treat as unavailable.
+            if (!doc.querySelector("#main .work, #workskin, .work.meta.group")) return true;
         }
         return false;
+    }
+
+    function checkWorkDeleted(workId) {
+        return fetch("/works/" + workId, {
+            credentials: "include",
+            redirect: "follow",
+            headers: { Accept: "text/html", "Cache-Control": "no-cache" },
+        })
+            .then(function (response) {
+                if (response.status === 404) return true;
+                return response.text().then(function (html) {
+                    var doc = new DOMParser().parseFromString(html, "text/html");
+                    return isUnavailableWorkPage(doc);
+                });
+            })
+            .catch(function () {
+                return false;
+            });
+    }
+
+    function reclassifyMissingDeleted(onProgress, onlyIdSet) {
+        var list = getMissingList();
+        var pending = list.filter(function (item) {
+            if (!item || !item.workId || item.deleted) return false;
+            if (onlyIdSet && !onlyIdSet[String(item.workId)]) return false;
+            return true;
+        });
+        if (!pending.length) return Promise.resolve(setMissingList(list));
+
+        var index = 0;
+
+        function next() {
+            if (index >= pending.length) {
+                return Promise.resolve(setMissingList(list));
+            }
+            var item = pending[index++];
+            if (onProgress) onProgress(index, pending.length, item.workId);
+            return checkWorkDeleted(item.workId).then(function (deleted) {
+                if (deleted) {
+                    item.deleted = true;
+                    item.at = Date.now();
+                }
+                return next();
+            });
+        }
+
+        return next();
     }
 
     function parseBookmarkIdFromHtml(html, workId) {
@@ -525,20 +579,42 @@
         }, MAKER_WAIT_MS);
     }
 
+    function normalizeMissingItem(item) {
+        if (!item || item.workId == null) return null;
+        var workId = String(item.workId);
+        return {
+            workId: workId,
+            url: item.url || workUrl(workId),
+            at: item.at || Date.now(),
+            deleted: item.deleted === true || item.deleted === "true" || item.deleted === 1,
+        };
+    }
+
     function getMissingList() {
         try {
             var list = JSON.parse(localStorage.getItem(MISSING_KEY) || "[]");
-            return Array.isArray(list) ? list : [];
+            if (!Array.isArray(list)) return [];
+            return list.map(normalizeMissingItem).filter(Boolean);
         } catch (e) {
             return [];
         }
     }
 
     function setMissingList(list) {
-        localStorage.setItem(MISSING_KEY, JSON.stringify(list || []));
+        var normalized = (list || []).map(normalizeMissingItem).filter(Boolean);
+        localStorage.setItem(MISSING_KEY, JSON.stringify(normalized));
+        return normalized;
     }
 
-    function recordMissingBookmark(workId) {
+    function dismissMissingReminderFlag() {
+        var s = getState(JOBS.backfill);
+        if (!s.showMissingReminder) return;
+        s.showMissingReminder = false;
+        setState(JOBS.backfill, s);
+    }
+
+    function recordMissingBookmark(workId, opts) {
+        opts = opts || {};
         workId = String(workId);
         var list = getMissingList();
         var found = false;
@@ -546,13 +622,71 @@
             if (String(list[i].workId) === workId) {
                 list[i].url = workUrl(workId);
                 list[i].at = Date.now();
+                // Never clear a previously confirmed deleted flag on re-record.
+                if (opts.deleted) list[i].deleted = true;
                 found = true;
                 break;
             }
         }
-        if (!found) list.push({ workId: workId, url: workUrl(workId), at: Date.now() });
+        if (!found) {
+            list.push({
+                workId: workId,
+                url: workUrl(workId),
+                at: Date.now(),
+                deleted: !!opts.deleted,
+            });
+        }
         setMissingList(list);
         return list;
+    }
+
+    function ficTrackerStorageKeys() {
+        var keys = ["FT_finished", "FT_favorites", "FT_toread", "FT_disliked"];
+        try {
+            var ft = JSON.parse(localStorage.getItem("FT_settings") || "{}") || {};
+            if (Array.isArray(ft.statuses)) {
+                ft.statuses.forEach(function (status) {
+                    if (status && status.storageKey) keys.push(status.storageKey);
+                });
+            }
+        } catch (e) {}
+        return keys.filter(function (key, i) {
+            return keys.indexOf(key) === i;
+        });
+    }
+
+    function removeWorkFromFicTracker(workId) {
+        workId = String(workId);
+        var removedFrom = [];
+        ficTrackerStorageKeys().forEach(function (key) {
+            var raw = localStorage.getItem(key) || "";
+            var ids = raw.split(",");
+            var next = [];
+            var changed = false;
+            for (var i = 0; i < ids.length; i++) {
+                var id = String(ids[i] || "").trim();
+                if (!id) continue;
+                if (id === workId) {
+                    changed = true;
+                    continue;
+                }
+                next.push(id);
+            }
+            if (changed) {
+                localStorage.setItem(key, next.join(","));
+                removedFrom.push(key);
+            }
+        });
+        return removedFrom;
+    }
+
+    function removeWorksFromFicTracker(workIds) {
+        var report = [];
+        (workIds || []).forEach(function (workId) {
+            var keys = removeWorkFromFicTracker(workId);
+            if (keys.length) report.push({ workId: String(workId), keys: keys });
+        });
+        return report;
     }
 
     // Deleted / Mystery: stamp work id + Deleted tag. No empty create.
@@ -561,7 +695,7 @@
         return resolveId
             .then(function (bookmarkId) {
                 if (!bookmarkId) {
-                    return { status: "no-bookmark", workId: workId, recordMissing: true };
+                    return { status: "no-bookmark", workId: workId, unavailable: true };
                 }
                 return fetchBookmarkData(bookmarkId).then(function (data) {
                     if (!data) return { status: "no-bookmark-form", workId: workId, bookmarkId: bookmarkId };
@@ -611,14 +745,18 @@
     function processCurrentWorkPage(job, workId) {
         var log = "[" + job.label + "] ";
 
+        function finalizeUnavailableNoBookmark(result) {
+            if (result.status !== "no-bookmark") return result;
+            var isFt = !!ftIdSet()[String(workId)];
+            result.recordMissing = !!job.trackMissing && isFt;
+            result.recordDeletedMissing = !!job.trackMissing && isFt;
+            result.unavailable = true;
+            if (!result.recordMissing) result.status = "skipped-unavailable";
+            return result;
+        }
+
         if (isUnavailableWorkPage(document)) {
-            return stampUnavailable(workId).then(function (result) {
-                if (result.status === "no-bookmark") {
-                    result.recordMissing = !!job.trackMissing && !!ftIdSet()[String(workId)];
-                    if (!result.recordMissing) result.status = "skipped-unavailable";
-                }
-                return result;
-            });
+            return stampUnavailable(workId).then(finalizeUnavailableNoBookmark);
         }
 
         return waitFor(function () {
@@ -627,7 +765,7 @@
             .then(function (ready) {
                 if (!ready) {
                     if (isUnavailableWorkPage(document) || !document.querySelector("#workskin")) {
-                        return stampUnavailable(workId);
+                        return stampUnavailable(workId).then(finalizeUnavailableNoBookmark);
                     }
                     return { status: "no-form", workId: workId };
                 }
@@ -639,8 +777,15 @@
 
                 if (!bookmarkId && !job.allowCreate) {
                     var isFt = !!ftIdSet()[String(workId)];
+                    var unavailable = isUnavailableWorkPage(document) || !document.querySelector("#workskin");
                     console.info(log + "Work " + workId + " has no AO3 bookmark.");
-                    return { status: "no-bookmark", workId: workId, recordMissing: isFt };
+                    return {
+                        status: "no-bookmark",
+                        workId: workId,
+                        recordMissing: isFt,
+                        recordDeletedMissing: isFt && unavailable,
+                        unavailable: unavailable,
+                    };
                 }
 
                 if (looksLikeMakerNotes(baseline)) {
@@ -783,7 +928,7 @@
         var workId = (result && result.workId) || state.lastWorkId;
 
         if (result && result.recordMissing && result.workId) {
-            recordMissingBookmark(result.workId);
+            recordMissingBookmark(result.workId, { deleted: !!result.recordDeletedMissing });
             if (!state.missingWorkIds) state.missingWorkIds = [];
             if (state.missingWorkIds.indexOf(String(result.workId)) === -1) {
                 state.missingWorkIds.push(String(result.workId));
@@ -846,7 +991,7 @@
             if (state.changedWorkIds && state.changedWorkIds.length) {
                 renderChangedWorks(job, state.changedWorkIds);
             }
-            if (state.showMissingReminder) renderMissingReminder(state.missingWorkIds);
+            if (state.showMissingReminder) renderMissingReminder(state.missingWorkIds, true);
             return;
         }
 
@@ -900,14 +1045,17 @@
         if (state.changedWorkIds.indexOf(workId) === -1) state.changedWorkIds.push(workId);
     }
 
-    function bannerShell(id) {
+    function bannerShell(id, light) {
         var el = document.getElementById(id);
-        if (el) return el;
-        el = document.createElement("div");
-        el.id = id;
-        el.style.cssText =
-            "position:fixed;z-index:99999;right:12px;bottom:12px;max-width:420px;max-height:60vh;overflow:auto;padding:10px 12px;background:#111;color:#fff;font:13px/1.4 sans-serif;border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.35)";
-        document.documentElement.appendChild(el);
+        if (!el) {
+            el = document.createElement("div");
+            el.id = id;
+            document.documentElement.appendChild(el);
+        }
+        // Same position/size always; only colors change for light (Userscripts-menu-like) panels.
+        el.style.cssText = light
+            ? "position:fixed;z-index:99999;right:12px;bottom:12px;max-width:420px;max-height:60vh;overflow:auto;padding:10px 12px;background:#fff;color:#2a2a2a;font:13px/1.4 sans-serif;border:1px solid #ccc;border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.18)"
+            : "position:fixed;z-index:99999;right:12px;bottom:12px;max-width:420px;max-height:60vh;overflow:auto;padding:10px 12px;background:#111;color:#fff;font:13px/1.4 sans-serif;border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.35)";
         return el;
     }
 
@@ -980,28 +1128,199 @@
         );
     }
 
-    function renderMissingReminder(workIds) {
-        var ids = workIds && workIds.length
-            ? workIds.map(String)
-            : getMissingList().map(function (item) {
-                  return String(item.workId);
-              });
-        if (!ids.length) {
+    function clearMissingIds(ids) {
+        var idSet = {};
+        (ids || []).forEach(function (id) {
+            idSet[String(id)] = true;
+        });
+        var s = getState(JOBS.backfill);
+        s.missingWorkIds = (s.missingWorkIds || []).filter(function (id) {
+            return !idSet[String(id)];
+        });
+        s.showMissingReminder = s.missingWorkIds.length > 0;
+        setState(JOBS.backfill, s);
+        setMissingList(
+            getMissingList().filter(function (item) {
+                return !idSet[String(item.workId)];
+            })
+        );
+    }
+
+    function paintMissingReminderPanel(items) {
+        if (!items.length) {
             alert("notes-batch: no Missing Bookmark records.");
             return;
         }
-        renderWorkLinkPanel(
-            "notes-batch-missing-panel",
-            "FT marked, no AO3 bookmark (" + ids.length + ")",
-            ids,
-            function () {
-                setMissingList([]);
-                var s = getState(JOBS.backfill);
-                s.missingWorkIds = [];
-                s.showMissingReminder = false;
-                setState(JOBS.backfill, s);
+
+        var deletedItems = items.filter(function (item) {
+            return !!item.deleted;
+        });
+        var otherItems = items.filter(function (item) {
+            return !item.deleted;
+        });
+        var allIds = items.map(function (item) {
+            return String(item.workId);
+        });
+
+        var panel = bannerShell("notes-batch-missing-panel", true);
+        panel.innerHTML = "";
+
+        var title = document.createElement("div");
+        title.style.fontWeight = "600";
+        title.textContent = "Missing Bookmark (" + items.length + ")";
+        panel.appendChild(title);
+
+        function appendSection(label, sectionItems, withActions) {
+            if (!sectionItems.length) return;
+            var heading = document.createElement("div");
+            heading.style.marginTop = "10px";
+            heading.style.fontWeight = "600";
+            heading.textContent = label + " (" + sectionItems.length + ")";
+            panel.appendChild(heading);
+            sectionItems.forEach(function (item) {
+                var id = String(item.workId);
+                var row = document.createElement("div");
+                row.style.cssText =
+                    "display:flex;align-items:center;gap:6px;margin-top:4px;min-width:0;";
+
+                var link = document.createElement("a");
+                link.href = workUrl(id);
+                link.target = "_blank";
+                link.rel = "noopener";
+                link.style.cssText =
+                    "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#900;";
+                link.textContent = workUrl(id);
+                link.title = workUrl(id);
+                row.appendChild(link);
+
+                if (withActions) {
+                    var keep = document.createElement("button");
+                    keep.type = "button";
+                    keep.textContent = "✔️";
+                    keep.title = "keep";
+                    keep.style.cursor = "pointer";
+                    keep.addEventListener("click", function () {
+                        clearMissingIds([id]);
+                        var next = getMissingList();
+                        if (!next.length) panel.remove();
+                        else paintMissingReminderPanel(next);
+                    });
+                    row.appendChild(keep);
+
+                    var remove = document.createElement("button");
+                    remove.type = "button";
+                    remove.textContent = "❌";
+                    remove.title = "remove FT";
+                    remove.style.cursor = "pointer";
+                    remove.addEventListener("click", function () {
+                        removeWorksFromFicTracker([id]);
+                        clearMissingIds([id]);
+                        var next = getMissingList();
+                        if (!next.length) panel.remove();
+                        else paintMissingReminderPanel(next);
+                    });
+                    row.appendChild(remove);
+                }
+
+                panel.appendChild(row);
+            });
+        }
+
+        if (deletedItems.length) {
+            var hint = document.createElement("div");
+            hint.style.cssText = "margin-top:6px;opacity:0.85;";
+            hint.textContent = "✔️ keep / ❌ remove FT";
+            panel.appendChild(hint);
+            appendSection("Deleted + no bookmark", deletedItems, true);
+        }
+        appendSection("Still available, no bookmark", otherItems, false);
+
+        var actions = document.createElement("div");
+        actions.style.marginTop = "10px";
+
+        function addBtn(label, onClick) {
+            var btn = document.createElement("button");
+            btn.type = "button";
+            btn.textContent = label;
+            btn.style.cssText = "margin-right:8px;cursor:pointer;";
+            btn.addEventListener("click", onClick);
+            actions.appendChild(btn);
+        }
+
+        addBtn("Copy links", function () {
+            var text = allIds.map(workUrl).join("\n");
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(text);
+            } else {
+                window.prompt("Copy these links:", text);
             }
-        );
+        });
+        addBtn("Recheck deleted", function () {
+            renderMissingReminder(null, true);
+        });
+        addBtn("Clear list", function () {
+            setMissingList([]);
+            var s = getState(JOBS.backfill);
+            s.missingWorkIds = [];
+            s.showMissingReminder = false;
+            setState(JOBS.backfill, s);
+            panel.remove();
+        });
+        addBtn("Dismiss", function () {
+            dismissMissingReminderFlag();
+            panel.remove();
+        });
+        panel.appendChild(actions);
+    }
+
+    function renderMissingReminder(workIds, forceRecheck) {
+        var stored = getMissingList();
+        var idFilter = null;
+        if (workIds && workIds.length) {
+            idFilter = {};
+            workIds.forEach(function (id) {
+                idFilter[String(id)] = true;
+            });
+        }
+
+        var items = stored.filter(function (item) {
+            return !idFilter || idFilter[String(item.workId)];
+        });
+        if (!items.length && stored.length) items = stored.slice();
+        if (!items.length) {
+            alert("notes-batch: no Missing Bookmark records.");
+            return;
+        }
+
+        if (!forceRecheck) {
+            paintMissingReminderPanel(items);
+            return;
+        }
+
+        var panel = bannerShell("notes-batch-missing-panel", true);
+        panel.innerHTML = "";
+        var title = document.createElement("div");
+        title.style.fontWeight = "600";
+        title.textContent = "Missing Bookmark";
+        panel.appendChild(title);
+        var status = document.createElement("div");
+        status.style.marginTop = "6px";
+        status.textContent = "Rechecking works for deleted/404…";
+        panel.appendChild(status);
+
+        reclassifyMissingDeleted(
+            function (done, total, workId) {
+                status.textContent =
+                    "Rechecking deleted/404: " + done + "/" + total + " (work " + workId + ")…";
+            },
+            idFilter
+        ).then(function () {
+            var refreshed = getMissingList().filter(function (item) {
+                return !idFilter || idFilter[String(item.workId)];
+            });
+            if (!refreshed.length) refreshed = getMissingList();
+            paintMissingReminderPanel(refreshed);
+        });
     }
 
     function renderBanner(job, state) {
@@ -1062,6 +1381,7 @@
             btn.addEventListener("click", function () {
                 var s = getState(job);
                 s.message = "";
+                if (job === JOBS.backfill) s.showMissingReminder = false;
                 setState(job, s);
             });
         }
@@ -1148,9 +1468,8 @@
         if (isWorkPagePath(location.pathname)) runOnWorkPage(running);
     } else {
         var backfillIdle = getState(JOBS.backfill);
-        if (backfillIdle.showMissingReminder && backfillIdle.missingWorkIds && backfillIdle.missingWorkIds.length) {
-            renderMissingReminder(backfillIdle.missingWorkIds);
-        }
+        // Do not auto-open Missing panel on every navigation; open from Notes menu
+        // or the Done banner "Show missing" button. Recheck results stay in storage.
         var seenIdle = getState(JOBS.seen);
         if (seenIdle.message && /Done|Stopped/.test(seenIdle.message)) renderBanner(JOBS.seen, seenIdle);
         if (backfillIdle.message && /Done|Stopped/.test(backfillIdle.message)) {
