@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AO3 Translator (fennec)
 // @namespace    https://github.com/V-Lipset/ao3-chinese
-// @description  本地 fork：悬浮球位置 + 术语表双写 localStorage（ao3t_*）供 Script Sync；不含 API Key。基于 1.10.2-2026-09-22。
+// @description  本地 fork：除 API/WebDAV 外设置双写 localStorage（ao3t_*）供 Script Sync；界面翻译与作品屏蔽默认关闭。基于 1.10.2-2026-09-22。
 // @version      1.10.2-fennec
 // @author       V-Lipset
 // @license      GPL-3.0
@@ -56,6 +56,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_listValues
 // @grant        GM_deleteValue
 // @grant        GM_registerMenuCommand
 // @grant        GM_unregisterMenuCommand
@@ -112,8 +113,8 @@
 	const DEFAULT_CONFIG = {
 		GENERAL: {
 			enable_RegExp: true,
-			enable_transDesc: false,
-			enable_ui_trans: true,
+			enable_transDesc: true,
+			enable_ui_trans: false,
 			show_fab: true,
 			log_level: 'INFO',
 			log_auto_clear: 3,
@@ -139,7 +140,7 @@
 			}
 		},
 		BLOCKER: {
-			enabled: true,
+			enabled: false,
 			show_reasons: true,
 			current_view: 'tags',
 			current_sub_view: 'black',
@@ -10654,7 +10655,7 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 			};
 
 			// 1. 界面翻译开关
-			const uiTransEnabled = GM_getValue('enable_ui_trans', true);
+			const uiTransEnabled = GM_getValue('enable_ui_trans', DEFAULT_CONFIG.GENERAL.enable_ui_trans);
 			register(uiTransEnabled ? '禁用界面翻译' : '启用界面翻译', () => {
 				const newState = !uiTransEnabled;
 				GM_setValue('enable_ui_trans', newState);
@@ -10843,13 +10844,41 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 			}
 			return null;
 		};
+		const inferSnapEdge = (pos, winW, baseH) => {
+			if (!fabContainer.classList.contains('snapped')) return null;
+			const dist = {
+				left: pos.x,
+				right: winW - (pos.x + fabSize.width),
+				top: pos.y,
+				bottom: baseH - (pos.y + fabSize.height)
+			};
+			const minH = Math.min(dist.left, dist.right);
+			const minV = Math.min(dist.top, dist.bottom);
+			if (minH <= minV) return dist.left <= dist.right ? 'left' : 'right';
+			return dist.top <= dist.bottom ? 'top' : 'bottom';
+		};
+
+		const positionFromSnapEdge = (edge, winW, baseH) => {
+			switch (edge) {
+				case 'left': return { x: -fabSize.width / 2, y: parseFloat(fabContainer.style.top) || baseH * 0.75 };
+				case 'right': return { x: winW - fabSize.width / 2, y: parseFloat(fabContainer.style.top) || baseH * 0.75 };
+				case 'top': return { x: parseFloat(fabContainer.style.left) || winW - fabSize.width / 2, y: -fabSize.height / 2 };
+				case 'bottom': return { x: parseFloat(fabContainer.style.left) || winW - fabSize.width / 2, y: baseH - fabSize.height / 2 };
+				default: return null;
+			}
+		};
+
 		const savePosition = debounce((pos) => {
 			const winW = document.documentElement.clientWidth;
 			const baseH = Math.max(maxWinHeight, window.innerHeight);
+			const snapped = fabContainer.classList.contains('snapped');
+			const snapEdge = inferSnapEdge(pos, winW, baseH);
 			const payload = {
 				xRatio: winW > 0 ? pos.x / winW : 0,
 				yRatio: baseH > 0 ? pos.y / baseH : 0,
-				x: pos.x, y: pos.y
+				x: pos.x, y: pos.y,
+				snapped: snapped && !!snapEdge,
+				snapEdge: snapEdge || null
 			};
 			if (typeof ScriptSyncBridge !== 'undefined') {
 				ScriptSyncBridge.set(FAB_POSITION_KEY, payload);
@@ -10913,8 +10942,8 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 		// 核心位置判定逻辑
 		const snapDecision = (forceRetract = false, useTransition = true) => {
 			if (isDragging) return;
-			// 键盘级遮挡期间不贴边：避免贴到键盘下方；地址栏等小遮挡不受影响
-			if (isKeyboardObstructed()) return;
+			// 仅在与输入框相关、疑似键盘弹出时不贴边（Fennec 地址栏单独变化不应阻断贴边）
+			if (isKeyboardObstructed() && isEditableFocused()) return;
 			window.removeEventListener('mousemove', checkMouseLeave);
 
 			// 最高优先级：面板打开时，绝对不允许贴边
@@ -11152,8 +11181,14 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 				setPosition(finalPos);
 				savePosition(finalPos);
 				preKeyboardPos = null;
-				snapDecision(false, false);
-				if (isMobileKeyboardState()) repositionForKeyboard();
+				snapDecision(lastPointerType === 'touch', false);
+				if (isMobileKeyboardState() && isEditableFocused()) repositionForKeyboard();
+			} else if (lastPointerType === 'touch' && !hasLongPressed) {
+				setTimeout(() => {
+					if (!isDragging && (!panelLogic.panel || panelLogic.panel.style.display !== 'flex')) {
+						snapDecision(true);
+					}
+				}, 300);
 			}
 		};
 
@@ -11285,10 +11320,30 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 			vvForListen.addEventListener('resize', debounce(handleViewportChange, 120), { passive: true });
 		}
 
+		const applyStoredSnapLayout = (raw) => {
+			if (!raw || !raw.snapped || !raw.snapEdge) return;
+			const winW = document.documentElement.clientWidth;
+			const baseH = Math.max(maxWinHeight, window.innerHeight);
+			const pos = positionFromSnapEdge(raw.snapEdge, winW, baseH);
+			if (!pos) return;
+			if (typeof raw.yRatio === 'number' && (raw.snapEdge === 'left' || raw.snapEdge === 'right')) {
+				pos.y = raw.yRatio * baseH;
+			}
+			if (typeof raw.xRatio === 'number' && (raw.snapEdge === 'top' || raw.snapEdge === 'bottom')) {
+				pos.x = raw.xRatio * winW;
+			}
+			setPosition(pos);
+			fabContainer.classList.add('snapped');
+			fabContainer.classList.remove('is-active');
+		};
+
 		const initializePosition = () => {
 			updateFabSize();
 			const winW = document.documentElement.clientWidth;
 			const winH = Math.max(maxWinHeight, window.innerHeight);
+			const raw = (typeof ScriptSyncBridge !== 'undefined')
+				? ScriptSyncBridge.get(FAB_POSITION_KEY)
+				: GM_getValue(FAB_POSITION_KEY);
 			let initialPosition = getPositionFromStorage();
 			if (!initialPosition) {
 				initialPosition = {
@@ -11297,17 +11352,37 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 				};
 			}
 			setPosition(initialPosition);
-			setTimeout(() => {
-				if (isMobileKeyboardState()) {
+			if (raw && raw.snapped && raw.snapEdge) {
+				applyStoredSnapLayout(raw);
+			}
+			const runSnapPass = () => {
+				if (isMobileKeyboardState() && isEditableFocused()) {
 					keyboardState = 'open';
 					repositionForKeyboard();
 				} else if (!isEditableFocused()) {
-					snapDecision(true);
+					if (raw && raw.snapped && raw.snapEdge) {
+						applyStoredSnapLayout(raw);
+					} else {
+						snapDecision(true);
+					}
 				}
-			}, 100);
+			};
+			setTimeout(runSnapPass, 100);
+			setTimeout(runSnapPass, 600);
 		};
 
 		initializePosition();
+
+		document.addEventListener('ao3-scriptsync-mirror-updated', () => {
+			const raw = (typeof ScriptSyncBridge !== 'undefined')
+				? ScriptSyncBridge.get(FAB_POSITION_KEY)
+				: GM_getValue(FAB_POSITION_KEY);
+			if (raw && raw.snapped && raw.snapEdge) {
+				applyStoredSnapLayout(raw);
+			} else if (!isEditableFocused()) {
+				snapDecision(true);
+			}
+		});
 
 		return {
 			toggleFabVisibility: (forceState) => {
@@ -24843,17 +24918,32 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 	const GLOSSARY_RAW_TEXT_CACHE_MAX = 30;
 
 	/**
-	 * Script Sync 桥：将白名单 GM 键镜像到 localStorage（ao3t_*），不含 API Key。
+	 * Script Sync 桥：除 API Key / WebDAV 凭据外，将设置镜像到 localStorage（ao3t_*）。
 	 * 供 AO3: Script Sync 勾选同步；并在 Fennec 等 GM 易丢环境用 localStorage 回填。
 	 */
 	const ScriptSyncBridge = {
 		PREFIX: 'ao3t_',
-		KEYS: [
+		STATIC_KEYS: [
 			'ao3_fab_position',
-			CUSTOM_GLOSSARIES_KEY,
-			GLOSSARY_METADATA_KEY,
-			ONLINE_GLOSSARY_ORDER_KEY,
-			LAST_SELECTED_GLOSSARY_KEY
+			'enable_RegExp', 'enable_transDesc', 'show_fab', 'transEngine',
+			'translation_display_mode', 'from_lang', 'to_lang', 'lang_detector',
+			'lang_detector_fallback', 'enable_ui_trans',
+			'ao3_log_level', 'ao3_log_auto_clear', 'custom_url_first_save_done',
+			'ao3_translation_mode', 'ao3_auto_translate', 'hide_whitelist_prompt',
+			'ao3_update_check_interval',
+			'show_status_light',
+			'ao3_export_selection_memory', 'ao3_local_glossary_selected_id',
+			'ao3_post_replace_selected_id', 'ao3_fab_manage_mode', 'ao3_fab_manage_gesture',
+			'ao3_export_last_format', 'ao3_export_last_action', 'ao3_export_selected_formats',
+			CUSTOM_GLOSSARIES_KEY, GLOSSARY_METADATA_KEY, ONLINE_GLOSSARY_ORDER_KEY, LAST_SELECTED_GLOSSARY_KEY,
+			POST_REPLACE_RULES_KEY,
+			CUSTOM_SERVICES_LIST_KEY,
+			AI_PROFILES_KEY,
+			FORMATTING_PROFILES_KEY, FORMATTING_SELECTED_ID_KEY,
+			'ao3_fab_actions',
+			'ao3_export_templates', 'ao3_export_selected_templates',
+			'ao3_cache_auto_cleanup_enabled', 'ao3_cache_max_items', 'ao3_cache_max_days', 'ao3_cache_max_size_bytes',
+			...BLOCKER_KEYS
 		],
 		_listening: false,
 
@@ -24861,7 +24951,63 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 			return this.PREFIX + key;
 		},
 
+		isApiKey(key) {
+			return key.endsWith('_keys_string') || key.endsWith('_keys_array') || key.endsWith('_key_index');
+		},
+
+		isWebdavKey(key) {
+			return key.startsWith('webdav_');
+		},
+
+		shouldMirror(key) {
+			if (typeof key !== 'string' || !key) return false;
+			if (this.isApiKey(key) || this.isWebdavKey(key)) return false;
+			if (this.STATIC_KEYS.includes(key)) return true;
+			if (key.startsWith('service_collapsed_')) return true;
+			if (key.startsWith('custom_service_last_action_')) return true;
+			if (key.startsWith(ACTIVE_MODEL_PREFIX_KEY)) return true;
+			if (key.endsWith('_custom_model_mapping')) return true;
+			if (key.endsWith('_model') && !key.endsWith('_custom_model')) return true;
+			return false;
+		},
+
+		collectKnownKeys() {
+			const keys = new Set(this.STATIC_KEYS);
+			try {
+				for (let i = 0; i < localStorage.length; i++) {
+					const k = localStorage.key(i);
+					if (!k || !k.startsWith(this.PREFIX)) continue;
+					const gmKey = k.slice(this.PREFIX.length);
+					if (this.shouldMirror(gmKey)) keys.add(gmKey);
+				}
+			} catch (e) { /* ignore */ }
+			if (typeof GM_listValues === 'function') {
+				try {
+					GM_listValues().forEach((k) => {
+						if (this.shouldMirror(k)) keys.add(k);
+					});
+				} catch (e) { /* ignore */ }
+			}
+			if (typeof engineMenuConfig !== 'undefined') {
+				Object.keys(engineMenuConfig).forEach((id) => {
+					if (engineMenuConfig[id].modelGmKey) keys.add(engineMenuConfig[id].modelGmKey);
+					keys.add(`${id}_custom_model_mapping`);
+					keys.add(`service_collapsed_${id}`);
+				});
+			}
+			try {
+				GM_getValue(CUSTOM_SERVICES_LIST_KEY, []).forEach((s) => {
+					if (!s || !s.id) return;
+					keys.add(`${ACTIVE_MODEL_PREFIX_KEY}${s.id}`);
+					keys.add(`custom_service_last_action_${s.id}`);
+					keys.add(`service_collapsed_${s.id}`);
+				});
+			} catch (e) { /* ignore */ }
+			return [...keys];
+		},
+
 		writeMirror(key, value) {
+			if (!this.shouldMirror(key)) return;
 			try {
 				if (value === undefined) {
 					localStorage.removeItem(this.lsKey(key));
@@ -24910,7 +25056,7 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 		 * 启动时：GM 空则从 mirror hydrate；GM 有值则 seed 到 mirror（让 Script Sync 能立刻看到）。
 		 */
 		hydrateFromMirror() {
-			for (const key of this.KEYS) {
+			for (const key of this.collectKnownKeys()) {
 				const gmVal = GM_getValue(key);
 				if (gmVal !== undefined) {
 					this.writeMirror(key, gmVal);
@@ -24923,12 +25069,90 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 			}
 		},
 
+		_isGlossaryKey(key) {
+			return key === CUSTOM_GLOSSARIES_KEY
+				|| key === GLOSSARY_METADATA_KEY
+				|| key === ONLINE_GLOSSARY_ORDER_KEY
+				|| key === LAST_SELECTED_GLOSSARY_KEY;
+		},
+
+		_applyMirrorToGm(key, parsed) {
+			if (!this.shouldMirror(key)) return false;
+			const gmVal = GM_getValue(key);
+			try {
+				if (JSON.stringify(gmVal) === JSON.stringify(parsed)) return false;
+			} catch (e) { /* fall through */ }
+			GM_setValue(key, parsed);
+			if (this._isGlossaryKey(key) && typeof invalidateGlossaryCache === 'function') {
+				invalidateGlossaryCache();
+			}
+			if (key === 'enable_ui_trans') {
+				FeatureSet.enable_ui_trans = !!parsed;
+			}
+			if (typeof CrossTabSyncManager !== 'undefined' && CrossTabSyncManager.refreshMemoryAndUI) {
+				CrossTabSyncManager.refreshMemoryAndUI(key, parsed);
+			}
+			return true;
+		},
+
+		pullFromMirror(key) {
+			const mirrored = this.readMirror(key);
+			if (mirrored === undefined) return false;
+			return this._applyMirrorToGm(key, mirrored);
+		},
+
+		pullAllFromMirror() {
+			let changed = false;
+			for (const key of this.collectKnownKeys()) {
+				if (this.pullFromMirror(key)) changed = true;
+			}
+			if (changed) {
+				document.dispatchEvent(new CustomEvent('ao3-scriptsync-mirror-updated'));
+			}
+			return changed;
+		},
+
+		installGmHook() {
+			if (this._gmHooked) return;
+			const self = this;
+			const origSet = GM_setValue;
+			GM_setValue = function mirrorSetValue(name, value) {
+				origSet(name, value);
+				if (self.shouldMirror(name)) self.writeMirror(name, value);
+			};
+			this._gmHooked = true;
+		},
+
+		startMirrorWatch() {
+			if (this._mirrorWatch) return;
+			const self = this;
+			window.addEventListener('storage', (e) => {
+				if (!e.key || !e.key.startsWith(self.PREFIX)) return;
+				const gmKey = e.key.slice(self.PREFIX.length);
+				if (!self.shouldMirror(gmKey)) return;
+				if (e.newValue == null) return;
+				try {
+					const parsed = JSON.parse(e.newValue);
+					if (self._applyMirrorToGm(gmKey, parsed)) {
+						document.dispatchEvent(new CustomEvent('ao3-scriptsync-mirror-updated'));
+					}
+				} catch (err) {
+					console.warn('[AO3 Translator] ScriptSyncBridge storage pull failed:', gmKey, err);
+				}
+			});
+			document.addEventListener('visibilitychange', () => {
+				if (document.visibilityState === 'visible') self.pullAllFromMirror();
+			});
+			this._mirrorWatch = true;
+		},
+
 		init() {
+			this.installGmHook();
 			this.hydrateFromMirror();
+			this.startMirrorWatch();
 			if (this._listening) return;
 			if (typeof GM_addValueChangeListener === 'function') {
-				for (const key of this.KEYS) {
-					if (key === 'ao3_fab_position') continue; // FAB 经 set() 显式双写
+				for (const key of this.STATIC_KEYS) {
 					GM_addValueChangeListener(key, (name, oldVal, newVal) => {
 						try {
 							if (JSON.stringify(oldVal) === JSON.stringify(newVal)) return;

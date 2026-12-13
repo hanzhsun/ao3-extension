@@ -93,17 +93,19 @@ Preferences 里 FicTracker Settings 模板不编译（`{{ s.tag }}` 原样显示
 - 原版保留：`AO3 Translator-1.10.2-2026-09-22.user.js`
 - 改动版：`AO3 Translator-1.10.2-fennec.user.js`（不要与原版同时启用）
 
-改动版：悬浮球位置 + 术语表双写 `localStorage`（`ao3t_*`），供 **AO3: Script Sync** 勾选同步；不含 API Key。已去掉 `@downloadURL` / `@updateURL`。
+改动版：除 **API Key** / **WebDAV 凭据** 外，设置双写 `localStorage`（`ao3t_*`），供 **AO3: Script Sync** 勾选同步。界面翻译与作品屏蔽默认关闭。已去掉 `@downloadURL` / `@updateURL`。
 
-在 Script Sync 存储表里打开下列键的 Sync（Source 可能为 unknown）：
+首次打开 AO3 后，在 Script Sync 存储表里对以 `ao3t_` 开头的键打开 Sync（Source 可能为 unknown）。常见类别：
 
-| localStorage 键 | 含义 |
+| 前缀 / 键 | 含义 |
 | --- | --- |
 | `ao3t_ao3_fab_position` | 悬浮球位置（含贴边） |
-| `ao3t_ao3_custom_glossaries` | 本地术语表 |
-| `ao3t_ao3_glossary_metadata` | 在线术语表启用状态 |
-| `ao3t_ao3_online_glossary_order` | 在线术语表顺序 |
-| `ao3t_ao3_last_selected_glossary_url` | 上次选中的术语表 |
+| `ao3t_enable_*` / `ao3t_from_lang` 等 | 通用设置（含界面翻译开关） |
+| `ao3t_ao3_custom_glossaries` 等 | 术语表 |
+| `ao3t_ao3_blocker_*` | 作品屏蔽 |
+| `ao3t_ao3_fab_actions` / `ao3t_ao3_formatting_*` 等 | 悬浮操作、格式、后处理、缓存策略等 |
+| ~~`ao3t_*_keys_*`~~ | **不同步**（API Key） |
+| ~~`ao3t_webdav_*`~~ | **不同步**（WebDAV 凭据） |
 
-Fennec 等 GM 易丢环境：启动时若 GM 无值会从上述 `ao3t_*` 回填。
+Fennec：GM 空则从 `ao3t_*` 回填；改设置后自动双写，再点 Script Sync 上传。切回 AO3 标签页会应用对端镜像。
 
