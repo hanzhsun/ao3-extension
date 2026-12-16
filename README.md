@@ -12,6 +12,8 @@
 | **FicTracker**（stay） | 点状态时 create/update；点击重读表单带走 Maker notes                     |
 
 
+
+
 ### 安装
 
 1. Bookmark Maker、Seen History、FicTracker-stay
@@ -35,6 +37,8 @@
 2. 有书签：打开 → Maker 填 notes → `bookmark-patch` UPDATE
 3. 点 FT：stay 重读表单后 create/update
 
+
+
 ### notes-batch
 
 顶栏 **Notes**：
@@ -44,7 +48,7 @@
 | -------------------- | ------------------------------------- | --------------------------------------------------- |
 | **Seen Notes**       | `kudoshistory_seen` \ `FT_`*          | - 无书签 → CREATE 私密+Maker notes - 有书签缺 notes → UPDATE |
 | **Maker Backfill**   | `FT_`* + `kudoshistory_bookmarked`\FT | 只 UPDATE 已有书签；不 CREATE                              |
-| **Missing Bookmark** | backfill 记录的 FT 无书签列表 | 右下角面板（Userscripts 配色）；已删每条链接后 ✔️ keep / ❌ remove FT |
+| **Missing Bookmark** | backfill 记录的 FT 无书签列表                 | 右下角面板（Userscripts 配色）；已删每条链接后 ✔️ keep / ❌ remove FT |
 
 
 无法查看的作品：
@@ -88,24 +92,46 @@ Preferences 里 FicTracker Settings 模板不编译（`{{ s.tag }}` 原样显示
 - 监听 DOM 清掉 Blocker 再次加上的边框类
 - 作品页 meta 卡补圆角裁切
 
+
+
 ## AO3 Translator（fennec）
 
 - 原版保留：`AO3 Translator-1.10.2-2026-09-22.user.js`
-- 改动版：`AO3 Translator-1.10.2-fennec.user.js`（不要与原版同时启用）
+- 改动版：`AO3 Translator-1.10.2-fennec.user.js`
 
-改动版：除 **API Key** / **WebDAV 凭据** 外，设置双写 `localStorage`（`ao3t_*`），供 **AO3: Script Sync** 勾选同步。界面翻译与作品屏蔽默认关闭。已去掉 `@downloadURL` / `@updateURL`。
 
-首次打开 AO3 后，在 Script Sync 存储表里对以 `ao3t_` 开头的键打开 Sync（Source 可能为 unknown）。常见类别：
 
-| 前缀 / 键 | 含义 |
-| --- | --- |
-| `ao3t_ao3_fab_position` | 悬浮球位置（含贴边） |
-| `ao3t_enable_*` / `ao3t_from_lang` 等 | 通用设置（含界面翻译开关） |
-| `ao3t_ao3_custom_glossaries` 等 | 术语表 |
-| `ao3t_ao3_blocker_*` | 作品屏蔽 |
-| `ao3t_ao3_fab_actions` / `ao3t_ao3_formatting_*` 等 | 悬浮操作、格式、后处理、缓存策略等 |
-| ~~`ao3t_*_keys_*`~~ | **不同步**（API Key） |
-| ~~`ao3t_webdav_*`~~ | **不同步**（WebDAV 凭据） |
+### 版本记录
 
-Fennec：GM 空则从 `ao3t_*` 回填；改设置后自动双写，再点 Script Sync 上传。切回 AO3 标签页会应用对端镜像。
 
+| `@version`       | 修改                                                                                                      |
+| ---------------- | ------------------------------------------------------------------------------------------------------- |
+| **1.10.2.1**     | 初版 fork：去掉 `@downloadURL` / `@updateURL`。`ScriptSyncBridge` 双写悬浮球位置 + 本地术语表到 `ao3t_`*。作品屏蔽默认关闭。         |
+| **1.10.2.2**     | 除 API Key / WebDAV 外设置均镜像。界面翻译默认关；「显示翻译按钮」默认开。`GM_setValue` hook；FAB 存 `snapped`/`snapEdge`；减轻地址栏误判挡贴边。 |
+| **1.10.2.3**（当前） | 镜像信封 `{v,t,d}` + `write_ts`/`applied_ts`，按时间戳合并，避免旧 GM 盖掉 Sync 结果。空术语表保护；同页 2s 轮询 pull；配额失败可打日志。        |
+
+
+
+
+### Script Sync 怎么用
+
+1. 两边都装 **fennec** 版 Translator（版本尽量一致）
+2. 各打开一次 AO3，在 Script Sync 里对 `ao3t_*` 打开 Sync（服务端 `enabled_keys` 为准；Source 可能为 unknown）
+3. **在改过设置的设备先 Sync**，再在另一台 Sync
+4. 对端 Sync 后等约 2 秒（同页轮询会拉 mirror→GM），或刷新 AO3
+
+镜像用时间戳：对端较新的 `ao3t_*` 会写入 GM；本机较新则不会被旧 mirror 盖掉。空的本地术语表不会在无新时间戳时清空非空 GM。
+
+
+| 前缀 / 键                                             | 含义                 |
+| -------------------------------------------------- | ------------------ |
+| `ao3t_ao3_fab_position`                            | 悬浮球位置（含贴边）         |
+| `ao3t_ao3_custom_glossaries` 等                     | **本地**术语表（非在线库正文）  |
+| `ao3t_enable_*` / `ao3t_from_lang` 等               | 通用设置               |
+| `ao3t_ao3_blocker_*`                               | 作品屏蔽               |
+| `ao3t_ao3_fab_actions` / `ao3t_ao3_formatting_*` 等 | 悬浮操作、格式、后处理等       |
+| `ao3t_*_keys_*`                                    | **不同步**（API Key）   |
+| `ao3t_webdav_*`                                    | **不同步**（WebDAV 凭据） |
+
+
+在线术语库正文 `ao3_imported_glossary` **不同步**，各端按 URL 自行拉取。

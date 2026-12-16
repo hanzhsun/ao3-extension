@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AO3 Translator (fennec)
 // @namespace    https://github.com/V-Lipset/ao3-chinese
-// @description  本地 fork：除 API/WebDAV 外设置双写 localStorage（ao3t_*）供 Script Sync；界面翻译与作品屏蔽默认关闭。基于 1.10.2-2026-09-22。
-// @version      1.10.2-fennec
+// @description  本地 fork：ao3t_* 双写供 Script Sync（信封时间戳）；界面翻译/屏蔽默认关，显示翻译按钮默认开。变更见 README。基于 1.10.2-2026-09-22。
+// @version      1.10.2.3
 // @author       V-Lipset
 // @license      GPL-3.0
 // @include      http*://archiveofourown.org/*
@@ -24919,10 +24919,13 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 
 	/**
 	 * Script Sync 桥：除 API Key / WebDAV 凭据外，将设置镜像到 localStorage（ao3t_*）。
-	 * 供 AO3: Script Sync 勾选同步；并在 Fennec 等 GM 易丢环境用 localStorage 回填。
+	 * 镜像格式 { v:1, t:timestamp, d:value }；用时间戳避免 GM/localStorage 互相踩踏。
 	 */
 	const ScriptSyncBridge = {
 		PREFIX: 'ao3t_',
+		WRITE_TS_KEY: 'ao3t__write_ts',
+		APPLIED_TS_KEY: 'ao3t__applied_ts',
+		POLL_MS: 2000,
 		STATIC_KEYS: [
 			'ao3_fab_position',
 			'enable_RegExp', 'enable_transDesc', 'show_fab', 'transEngine',
@@ -24946,6 +24949,9 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 			...BLOCKER_KEYS
 		],
 		_listening: false,
+		_applyingRemote: false,
+		_pendingMirrorT: 0,
+		_pollTimer: null,
 
 		lsKey(key) {
 			return this.PREFIX + key;
@@ -24961,6 +24967,7 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 
 		shouldMirror(key) {
 			if (typeof key !== 'string' || !key) return false;
+			if (key === '__write_ts' || key === '__applied_ts') return false;
 			if (this.isApiKey(key) || this.isWebdavKey(key)) return false;
 			if (this.STATIC_KEYS.includes(key)) return true;
 			if (key.startsWith('service_collapsed_')) return true;
@@ -24969,6 +24976,45 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 			if (key.endsWith('_custom_model_mapping')) return true;
 			if (key.endsWith('_model') && !key.endsWith('_custom_model')) return true;
 			return false;
+		},
+
+		_readTsMap(storageKey) {
+			try {
+				const raw = localStorage.getItem(storageKey);
+				if (!raw) return {};
+				const parsed = JSON.parse(raw);
+				return parsed && typeof parsed === 'object' ? parsed : {};
+			} catch (e) {
+				return {};
+			}
+		},
+
+		_writeTsMap(storageKey, map) {
+			try {
+				localStorage.setItem(storageKey, JSON.stringify(map));
+			} catch (e) {
+				console.warn('[AO3 Translator] ScriptSyncBridge ts map write failed:', storageKey, e);
+			}
+		},
+
+		getLocalWriteTs(key) {
+			return Number(this._readTsMap(this.WRITE_TS_KEY)[key]) || 0;
+		},
+
+		setLocalWriteTs(key, t) {
+			const map = this._readTsMap(this.WRITE_TS_KEY);
+			map[key] = t;
+			this._writeTsMap(this.WRITE_TS_KEY, map);
+		},
+
+		getAppliedTs(key) {
+			return Number(this._readTsMap(this.APPLIED_TS_KEY)[key]) || 0;
+		},
+
+		setAppliedTs(key, t) {
+			const map = this._readTsMap(this.APPLIED_TS_KEY);
+			map[key] = t;
+			this._writeTsMap(this.APPLIED_TS_KEY, map);
 		},
 
 		collectKnownKeys() {
@@ -25006,65 +25052,147 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 			return [...keys];
 		},
 
-		writeMirror(key, value) {
-			if (!this.shouldMirror(key)) return;
-			try {
-				if (value === undefined) {
-					localStorage.removeItem(this.lsKey(key));
-					return;
-				}
-				localStorage.setItem(this.lsKey(key), JSON.stringify(value));
-			} catch (e) {
-				console.warn('[AO3 Translator] ScriptSyncBridge writeMirror failed:', key, e);
-			}
-		},
-
-		readMirror(key) {
+		/**
+		 * @returns {{ t: number, d: any }|undefined}
+		 */
+		readMirrorEnvelope(key) {
 			try {
 				const raw = localStorage.getItem(this.lsKey(key));
 				if (raw === null) return undefined;
-				return JSON.parse(raw);
+				const parsed = JSON.parse(raw);
+				if (parsed && typeof parsed === 'object' && parsed.v === 1 && 'd' in parsed) {
+					return { t: Number(parsed.t) || 0, d: parsed.d };
+				}
+				// 旧格式：整段即数据
+				return { t: 0, d: parsed };
 			} catch (e) {
 				console.warn('[AO3 Translator] ScriptSyncBridge readMirror failed:', key, e);
 				return undefined;
 			}
 		},
 
+		readMirror(key) {
+			const env = this.readMirrorEnvelope(key);
+			return env ? env.d : undefined;
+		},
+
 		/**
-		 * GM 优先；GM 缺失时用 mirror 回填并返回。
+		 * @param {{ t?: number, updateWriteTs?: boolean, markApplied?: boolean }} [opts]
+		 * @returns {boolean} 是否写入成功
+		 */
+		writeMirror(key, value, opts = {}) {
+			if (!this.shouldMirror(key)) return false;
+			const t = opts.t != null ? opts.t : Date.now();
+			const updateWriteTs = opts.updateWriteTs !== false;
+			const markApplied = opts.markApplied === true;
+			try {
+				if (value === undefined) {
+					localStorage.removeItem(this.lsKey(key));
+					if (updateWriteTs) this.setLocalWriteTs(key, t);
+					if (markApplied) this.setAppliedTs(key, t);
+					return true;
+				}
+				localStorage.setItem(this.lsKey(key), JSON.stringify({ v: 1, t, d: value }));
+				if (updateWriteTs) this.setLocalWriteTs(key, t);
+				if (markApplied) this.setAppliedTs(key, t);
+				return true;
+			} catch (e) {
+				const quota = e && (e.name === 'QuotaExceededError' || e.code === 22);
+				if (typeof Logger !== 'undefined' && Logger.warn) {
+					Logger.warn('System', quota
+						? `ScriptSyncBridge 写入 localStorage 配额不足，跳过镜像: ${key}`
+						: `ScriptSyncBridge writeMirror failed: ${key}`, e);
+				} else {
+					console.warn('[AO3 Translator] ScriptSyncBridge writeMirror failed:', key, e);
+				}
+				return false;
+			}
+		},
+
+		_valuesEqual(a, b) {
+			try {
+				return JSON.stringify(a) === JSON.stringify(b);
+			} catch (e) {
+				return false;
+			}
+		},
+
+		_isEmptyCustomGlossaries(val) {
+			return Array.isArray(val) && val.length === 0;
+		},
+
+		_hasNonEmptyCustomGlossaries(val) {
+			return Array.isArray(val) && val.length > 0;
+		},
+
+		/**
+		 * 是否允许用 mirror 覆盖 GM（时间戳 + 空术语表保护）
+		 */
+		_shouldApplyMirror(key, envelope, gmVal) {
+			if (!envelope) return false;
+			const localWriteTs = this.getLocalWriteTs(key);
+			const appliedTs = this.getAppliedTs(key);
+			const mirrorT = envelope.t || 0;
+
+			// 空本地术语表不得覆盖非空 GM，除非 mirror 明确新于本机写入
+			if (key === CUSTOM_GLOSSARIES_KEY
+				&& this._isEmptyCustomGlossaries(envelope.d)
+				&& this._hasNonEmptyCustomGlossaries(gmVal)
+				&& !(mirrorT > localWriteTs)) {
+				return false;
+			}
+
+			if (gmVal === undefined) return true;
+			if (this._valuesEqual(gmVal, envelope.d)) {
+				if (mirrorT > appliedTs) this.setAppliedTs(key, mirrorT);
+				return false;
+			}
+			// 仅当 mirror 新于本机成功声明的写入时间，才覆盖 GM（防止旧/失败镜像踩踏）
+			return mirrorT > localWriteTs;
+		},
+
+		/**
+		 * GM 优先读；缺失时用 mirror。不在 get 里盲目用旧 GM 盖 mirror。
 		 */
 		get(key, defaultValue) {
 			const gmVal = GM_getValue(key);
 			if (gmVal !== undefined) return gmVal;
-			const mirrored = this.readMirror(key);
-			if (mirrored !== undefined) {
-				try { GM_setValue(key, mirrored); } catch (e) { /* ignore */ }
-				return mirrored;
+			const env = this.readMirrorEnvelope(key);
+			if (env) {
+				this._applyMirrorToGm(key, env.d, env.t);
+				return env.d;
 			}
 			return defaultValue;
 		},
 
-		/**
-		 * 双写 GM + localStorage。
-		 */
 		set(key, value) {
 			GM_setValue(key, value);
-			this.writeMirror(key, value);
+			// hook 会 writeMirror；若 hook 未装则显式写
+			if (!this._gmHooked) this.writeMirror(key, value);
 		},
 
 		/**
-		 * 启动时：GM 空则从 mirror hydrate；GM 有值则 seed 到 mirror（让 Script Sync 能立刻看到）。
+		 * 启动：mirror 更新 → GM；否则 GM → mirror 种子。
 		 */
 		hydrateFromMirror() {
 			for (const key of this.collectKnownKeys()) {
 				const gmVal = GM_getValue(key);
-				if (gmVal !== undefined) {
-					this.writeMirror(key, gmVal);
+				const env = this.readMirrorEnvelope(key);
+				if (!env) {
+					if (gmVal !== undefined) this.writeMirror(key, gmVal);
 					continue;
 				}
-				const mirrored = this.readMirror(key);
-				if (mirrored !== undefined) {
-					try { GM_setValue(key, mirrored); } catch (e) { /* ignore */ }
+				const localWriteTs = this.getLocalWriteTs(key);
+				const mirrorNewer = (env.t || 0) > localWriteTs;
+				if (gmVal === undefined || (mirrorNewer && this._shouldApplyMirror(key, env, gmVal))) {
+					if (gmVal === undefined || !this._valuesEqual(gmVal, env.d)) {
+						this._applyMirrorToGm(key, env.d, env.t);
+					} else {
+						this.setAppliedTs(key, env.t || 0);
+					}
+				} else if (gmVal !== undefined) {
+					// 本机 GM 更新或同等：种子到 mirror（保留/刷新信封）
+					this.writeMirror(key, gmVal);
 				}
 			}
 		},
@@ -25076,29 +25204,51 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 				|| key === LAST_SELECTED_GLOSSARY_KEY;
 		},
 
-		_applyMirrorToGm(key, parsed) {
+		_applyMirrorToGm(key, data, mirrorT = 0) {
 			if (!this.shouldMirror(key)) return false;
 			const gmVal = GM_getValue(key);
+			if (this._valuesEqual(gmVal, data)) {
+				if (mirrorT) this.setAppliedTs(key, mirrorT);
+				return false;
+			}
+			if (key === CUSTOM_GLOSSARIES_KEY
+				&& this._isEmptyCustomGlossaries(data)
+				&& this._hasNonEmptyCustomGlossaries(gmVal)
+				&& !(mirrorT > this.getLocalWriteTs(key))) {
+				return false;
+			}
+
+			this._applyingRemote = true;
+			this._pendingMirrorT = mirrorT || Date.now();
 			try {
-				if (JSON.stringify(gmVal) === JSON.stringify(parsed)) return false;
-			} catch (e) { /* fall through */ }
-			GM_setValue(key, parsed);
+				GM_setValue(key, data);
+			} finally {
+				this._applyingRemote = false;
+				this._pendingMirrorT = 0;
+			}
+			this.setAppliedTs(key, mirrorT || Date.now());
+
 			if (this._isGlossaryKey(key) && typeof invalidateGlossaryCache === 'function') {
 				invalidateGlossaryCache();
 			}
 			if (key === 'enable_ui_trans') {
-				FeatureSet.enable_ui_trans = !!parsed;
+				FeatureSet.enable_ui_trans = !!data;
+			}
+			if (key === 'enable_transDesc') {
+				FeatureSet.enable_transDesc = !!data;
 			}
 			if (typeof CrossTabSyncManager !== 'undefined' && CrossTabSyncManager.refreshMemoryAndUI) {
-				CrossTabSyncManager.refreshMemoryAndUI(key, parsed);
+				CrossTabSyncManager.refreshMemoryAndUI(key, data);
 			}
 			return true;
 		},
 
 		pullFromMirror(key) {
-			const mirrored = this.readMirror(key);
-			if (mirrored === undefined) return false;
-			return this._applyMirrorToGm(key, mirrored);
+			const env = this.readMirrorEnvelope(key);
+			if (!env) return false;
+			const gmVal = GM_getValue(key);
+			if (!this._shouldApplyMirror(key, env, gmVal)) return false;
+			return this._applyMirrorToGm(key, env.d, env.t);
 		},
 
 		pullAllFromMirror() {
@@ -25118,9 +25268,36 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 			const origSet = GM_setValue;
 			GM_setValue = function mirrorSetValue(name, value) {
 				origSet(name, value);
-				if (self.shouldMirror(name)) self.writeMirror(name, value);
+				if (!self.shouldMirror(name)) return;
+				if (self._applyingRemote) {
+					// 保留对端时间戳，不记为本机写入（避免挡住后续 Sync）
+					self.writeMirror(name, value, {
+						t: self._pendingMirrorT || Date.now(),
+						updateWriteTs: false,
+						markApplied: true
+					});
+				} else {
+					const t = Date.now();
+					// 即使 localStorage 配额失败，也推进 write_ts，防止旧 mirror 盖回新 GM
+					self.setLocalWriteTs(name, t);
+					self.writeMirror(name, value, { t, updateWriteTs: false, markApplied: true });
+				}
 			};
 			this._gmHooked = true;
+		},
+
+		_fingerprintMirrors() {
+			const parts = [];
+			for (const key of this.STATIC_KEYS) {
+				if (key !== 'ao3_fab_position'
+					&& key !== CUSTOM_GLOSSARIES_KEY
+					&& key !== GLOSSARY_METADATA_KEY
+					&& key !== ONLINE_GLOSSARY_ORDER_KEY
+					&& key !== LAST_SELECTED_GLOSSARY_KEY) continue;
+				const env = this.readMirrorEnvelope(key);
+				parts.push(key + ':' + (env ? env.t : -1));
+			}
+			return parts.join('|');
 		},
 
 		startMirrorWatch() {
@@ -25128,12 +25305,18 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 			const self = this;
 			window.addEventListener('storage', (e) => {
 				if (!e.key || !e.key.startsWith(self.PREFIX)) return;
+				if (e.key === self.WRITE_TS_KEY || e.key === self.APPLIED_TS_KEY) return;
 				const gmKey = e.key.slice(self.PREFIX.length);
 				if (!self.shouldMirror(gmKey)) return;
 				if (e.newValue == null) return;
 				try {
 					const parsed = JSON.parse(e.newValue);
-					if (self._applyMirrorToGm(gmKey, parsed)) {
+					const env = (parsed && parsed.v === 1 && 'd' in parsed)
+						? { t: Number(parsed.t) || 0, d: parsed.d }
+						: { t: 0, d: parsed };
+					const gmVal = GM_getValue(gmKey);
+					if (!self._shouldApplyMirror(gmKey, env, gmVal)) return;
+					if (self._applyMirrorToGm(gmKey, env.d, env.t)) {
 						document.dispatchEvent(new CustomEvent('ao3-scriptsync-mirror-updated'));
 					}
 				} catch (err) {
@@ -25141,9 +25324,34 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 				}
 			});
 			document.addEventListener('visibilitychange', () => {
-				if (document.visibilityState === 'visible') self.pullAllFromMirror();
+				if (document.visibilityState === 'visible') {
+					self.pullAllFromMirror();
+					self._ensurePoll();
+				} else {
+					self._stopPoll();
+				}
 			});
 			this._mirrorWatch = true;
+			this._ensurePoll();
+		},
+
+		_ensurePoll() {
+			if (this._pollTimer) return;
+			let lastFp = this._fingerprintMirrors();
+			this._pollTimer = setInterval(() => {
+				if (document.visibilityState !== 'visible') return;
+				const fp = this._fingerprintMirrors();
+				// 指纹变化（同页 Script Sync 写入）或定期全量检查其它 ao3t_* 键
+				if (fp !== lastFp) lastFp = fp;
+				this.pullAllFromMirror();
+			}, this.POLL_MS);
+		},
+
+		_stopPoll() {
+			if (this._pollTimer) {
+				clearInterval(this._pollTimer);
+				this._pollTimer = null;
+			}
 		},
 
 		init() {
@@ -25154,11 +25362,12 @@ h1, h2, h3, h4, h5, h6, .meta-heading { page-break-after: avoid; }
 			if (typeof GM_addValueChangeListener === 'function') {
 				for (const key of this.STATIC_KEYS) {
 					GM_addValueChangeListener(key, (name, oldVal, newVal) => {
+						if (this._applyingRemote) return;
 						try {
 							if (JSON.stringify(oldVal) === JSON.stringify(newVal)) return;
-							this.writeMirror(name, newVal);
+							this.writeMirror(name, newVal, { updateWriteTs: true, markApplied: true });
 						} catch (e) {
-							this.writeMirror(name, newVal);
+							this.writeMirror(name, newVal, { updateWriteTs: true, markApplied: true });
 						}
 					});
 				}
